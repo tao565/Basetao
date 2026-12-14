@@ -5,6 +5,11 @@ import functorch.dim
 import torch
 from torch import nn
 from transformers import PretrainedConfig
+from transformers import PreTrainedModel
+from typing import Optional
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+
 class ModelConfig(PretrainedConfig):
     model_type = "Basetao"
     def __init__(
@@ -284,7 +289,13 @@ class Transformer(PreTrainedModel):
                 torch.nn.init.normal_(p,mean=0.0,std=0.02/math.sqrt(2*args.n_layers))
         #初始化最后一次前向传播的损失属性
         self.last_loss=None
-        self.OUT=CausalLMOutputwithPast()#输出容器
+        self.OUT=CausalLMOutputWithPast()#输出容器
+        self._no_split_modules = [name for name,_ in self.named_modules()]
+        #不分割的模块列表
+    def _init_weights(self, module):
+        #初始化权重的函数
+        if isinstance(module,nn.Linear):
+
 
 
 
