@@ -292,9 +292,61 @@ class Transformer(PreTrainedModel):
         self.OUT=CausalLMOutputWithPast()#输出容器
         self._no_split_modules = [name for name,_ in self.named_modules()]
         #不分割的模块列表
-    def _init_weights(self, module):
+    def _init_weights(self, module):git push origin main
         #初始化权重的函数
         if isinstance(module,nn.Linear):
+            torch.nn.init.normal_(module.weight,mena=0.0 std=0.02)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif ininstance(module,nn.Embedding):
+            torch.nn.init.normal_(module.weight,mean=0.0,std=0.02)
+    def forward(self,tokens:torch.Tensor,targets:Optional[torch.Tensor]=None,
+                **kwargs) -> torch.Tensor:
+    """
+    tokens:optional[torch.Tensor]输入token张量
+    targets:optional[torch.Tensor]目标token张量
+    kv_cache :bool 是否使用键值缓存
+    keyargs：其他关键字参数
+    self.OUT:CausalLMOutputWithPastS
+    """
+    if 'input_ids' in keyargs:
+        tokens=keyargs['input_ids']
+    if 'attention_mask'in keyargs:
+        targets=keyargs['attention_mask']
+    #前向传播函数
+    _bsz,seqlen=tokens.shape
+    #通过词嵌入层和Dropout层
+    h=self.tok_embeddings(tokens)
+    h=self.dropout(h)
+    #获取相对位置嵌入的频率
+    freqs_cos=self.freqs_cos[:seqlen]
+    freqs_sin = self.freqs_sin[:seqlen]
+    #通过Decoder层
+    for layer in self.layers:
+        h=layer(h,freqs_cos,freqs_sin)
+    通过归一化层
+    h=self.norm(h)
+    if targets is not None:
+        #如果给定了目标，计算损失
+        logits=self.output(h)
+        self.last_loss=F.cross_entropy(logits.view(-1,logits.size(-1)),targets.view(-1),ignore_index=0,reduction='none')
+    else:
+        #推理时的小优化：只对最后一个位置的输出进行前向传播
+        logits=self.output(h[:,[-1],:])
+        self.last_loss=None
+    #设置输出
+    self.OUT.__seitem__('logits',logits)
+    self.OUT.__seitem__('last_loss',self.last_loss)
+    return self.OUT
+
+@torch.inference_mode()
+def generate(self,idx,stop_id=None,max_new_tokens=256,temperature=1.0,top_k=None):
+    """
+    给定输入序列idx(形状为(bz,seq_len)的长整型张量)，通过多次生成新的token来完成序列。
+    在model。eval()模式下运行。效率较低的采样版本，没有使用键k/v cache
+    """
+
+
 
 
 
