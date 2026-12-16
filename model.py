@@ -165,6 +165,7 @@ class Attention(nn.Module):
     def forward(self,x:torch.Tensor,freqs_cos:torch.Tensor,freqs_sin:torch.Tensor):
         #获取批次大小和序列长度以及计算qkv
         bsz,seqlen,_=x.shape
+
         xq,xk,xv=self.wq(x),self.wk(x),self.wv(x)
         #调整形状以适应头的维度
         xq=xq.view(bsz,seqlen,self.n_local_heads,self.head_dim)
@@ -187,7 +188,7 @@ class Attention(nn.Module):
             #手动实现注意力机制
             scores = torch.matmul(xq,xk.transpose(2,3))/math.sqrt(self.head_dim)
             assert hasattr(self,'mask')
-            scores = scores + self.mask[:,:,:seqlen]
+            scores = scores + self.mask[:,:,:seqlen,:seqlen]
             scores = F.softmax(scores.float(),dim=-1).type_as(xq)
             scores = self.attn_dropout(scores)
             output = torch.matmul(scores,xv)
@@ -292,7 +293,7 @@ class Transformer(PreTrainedModel):
         self.OUT=CausalLMOutputWithPast()#输出容器
         self._no_split_modules = [name for name,_ in self.named_modules()]
         #不分割的模块列表
-    def _init_weights(self, module):git push origin main
+    def _init_weights(self, module):
         #初始化权重的函数
         if isinstance(module,nn.Linear):
             torch.nn.init.normal_(module.weight,mena=0.0 std=0.02)
@@ -301,7 +302,7 @@ class Transformer(PreTrainedModel):
         elif ininstance(module,nn.Embedding):
             torch.nn.init.normal_(module.weight,mean=0.0,std=0.02)
     def forward(self,tokens:torch.Tensor,targets:Optional[torch.Tensor]=None,
-                **kwargs) -> torch.Tensor:
+                **keyargs) -> torch.Tensor:
     """
     tokens:optional[torch.Tensor]输入token张量
     targets:optional[torch.Tensor]目标token张量
@@ -324,7 +325,7 @@ class Transformer(PreTrainedModel):
     #通过Decoder层
     for layer in self.layers:
         h=layer(h,freqs_cos,freqs_sin)
-    通过归一化层
+    #通过归一化层
     h=self.norm(h)
     if targets is not None:
         #如果给定了目标，计算损失
@@ -335,16 +336,42 @@ class Transformer(PreTrainedModel):
         logits=self.output(h[:,[-1],:])
         self.last_loss=None
     #设置输出
-    self.OUT.__seitem__('logits',logits)
-    self.OUT.__seitem__('last_loss',self.last_loss)
+    self.OUT.__setitem__('logits',logits)
+    self.OUT.__setitem__('last_loss',self.last_loss)
     return self.OUT
 
-@torch.inference_mode()
-def generate(self,idx,stop_id=None,max_new_tokens=256,temperature=1.0,top_k=None):
+    @torch.inference_mode()
+    def generate(self,idx,stop_id=None,max_new_tokens=256,temperature=1.0,top_k=None):
     """
     给定输入序列idx(形状为(bz,seq_len)的长整型张量)，通过多次生成新的token来完成序列。
     在model。eval()模式下运行。效率较低的采样版本，没有使用键k/v cache
     """
+        index=idx.shape[1]
+        for _ in range(max_new_tokens):
+        #如果序列上下文过长，截断它都最大长度
+            idx_cond = idx if idx.size(1)<= self.args.max_seq_len else idx[:,-self.agrs.max_seq_len:]
+        #前向传播获取序列中最后一个位置的logits
+        logits=self(idx_cond).logits
+        logits=logits[:,-1,:]#只保留最后一个时间步的输出
+
+        if temperature==0.0:
+            #选择最有可能的索引
+            _, idx_next=torch.topk(logits,k=1,dim=-1)
+        else:
+            #缩放logits 并应用softmax
+            logits=logits/temperature
+            if top_k is not None:
+                v,_=torch.topk(logits,min(top_k,logits.size(-1))
+                logits=logits[logits<v[:,[-1]]]=-float('Inf')
+            probs=F.softmax(logits,dim=-1)
+            idx_next,_=torch.multinomial(probs,num_samples=1)
+
+        if idx_next == stop_id:
+            break
+
+        #将采样的索引添加到序列中并继续
+        idx = torch.cat((idx,idx_next),dim=1)
+    return idx[:,index:]#只返回生成的token
 
 
 
