@@ -6,7 +6,7 @@ from tokenizers import (
     decoders,
     models,
     pre_tokenizers,
-    train_tokenizer,
+
     Tokenizer, trainers,
 )
 from tokenizers.normalizers import NFKC
