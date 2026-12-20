@@ -2,7 +2,7 @@ from torch.utils.data import Dataset
 import json
 import torch
 import numpy as np
-
+import random
 class PretrainDataset(Dataset):
     def __init__(self, data_path, tokenizer,max_length=512):
         super().__init__()
@@ -10,9 +10,21 @@ class PretrainDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.max_len = max_length
-        self.padding = 0
+        self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        total_lines = 13000000
+        sample_size = 100000
+
+        indices = set(random.sample(range(total_lines), sample_size))
+        self.data = []
+
+        print(f"正在随机抽取{sample_size:,}条训练数据...")
+
         with open(self.data_path, 'r', encoding='utf-8') as f:
-            self.data = f.readlines()
+            for i, line in enumerate(f):
+                if i in indices:
+                    self.data.append(line)
+
+        print(f"成功抽取 {len(self.data)} 条数据")
 
     def __len__(self):
         return len(self.data)

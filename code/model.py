@@ -1,7 +1,7 @@
 from typing import Tuple
 import math
 import torch.nn.functional as F
-import functorch.dim
+
 import torch
 from torch import nn
 from transformers import PretrainedConfig
@@ -138,30 +138,30 @@ class Attention(nn.Module):
         #本地计算头数，等于总头数除以模型并行处理大小
         self.n_local_heads=args.n_heads//model_parallel_size
         #b本地Kv头数，等于kv头数除以模型并行处理大小。
-        self.n_local_kv_heads=self.n_local_kv_heads // model_parallel_size
+        self.n_local_kv_heads = self.n_kv_heads // model_parallel_size
         #重复次数，用于扩展键和值的尺寸
         self.n_rep=self.n_local_heads // self.n_local_kv_heads
         #每个头的维度，等于模型维度除以头的总数
         self.head_dim=args.dim//args.n_heads
         #定义权重矩阵
-        self.wq = nn.linear(args.dim,args.n_heads*self.head_dim,bias=False)
-        self.wk = nn.linear(args.dim, self.n_kv_heads*self.head_dim, bias=False)
-        self.wv = nn.linear(args.dim, self.n_kv_heads*self.head_dim, bias=False)
+        self.wq = nn.Linear(args.dim,args.n_heads*self.head_dim,bias=False)
+        self.wk = nn.Linear(args.dim, self.n_kv_heads*self.head_dim, bias=False)
+        self.wv = nn.Linear(args.dim, self.n_kv_heads*self.head_dim, bias=False)
         #输出权重矩阵。
-        self.wo=nn.linear(args.n_heads*self.head_dim,args.dim,bias=False)
+        self.wo=nn.Linear(args.n_heads*self.head_dim,args.dim,bias=False)
         #droupout定义
         self.attn_dropout=nn.Dropout(args.dropout)
         self.resid_dropout=nn.Dropout(args.dropout)
         #保存dropout的概率
         self.dropout=args.dropout
         #检查是否使用flash attention(需要pytorch>=2.0)
-        self.flash=hasattr(torch.nn.functional,'scaled_dot_product_attention')
+        self.flash = args.flash_attn and hasattr(F, "scaled_dot_product_attention")
         if not self.flash:
             #若不支持Flash attention,则使用手动实现的注意力机制，并设置MASK
-            print("warning:using slow attention.flash attention requires pytorch>=2.0")
+
             #创建一个上三角矩阵，用于遮蔽未来信息
-            mask=torch.full((1,1,args.max_seq,args.max_seq_len),float("-inf"))
-            mask=torch.triu("mask",mask)
+            mask = torch.full((1, 1, args.max_seq_len, args.max_seq_len), float("-inf"))
+            self.register_buffer("mask", torch.triu(mask, diagonal=1), persistent=False)
     def forward(self,x:torch.Tensor,freqs_cos:torch.Tensor,freqs_sin:torch.Tensor):
         #获取批次大小和序列长度以及计算qkv
         bsz,seqlen,_=x.shape
@@ -179,7 +179,7 @@ class Attention(nn.Module):
         #将头作为批次维度处理
         xq=xq.transpose(1,2)
         xk=xk.transpose(1,2)
-        #根据是否支持Flash attention选择实现方式
+        xv = xv.transpose(1, 2)
         if self.flash:
             #使用flash attention
             output = torch.nn.functional.scaled_dot_product_attention(xq,xk,xv,attn_mask=None,dropout_p=self.dropout
@@ -192,12 +192,12 @@ class Attention(nn.Module):
             scores = F.softmax(scores.float(),dim=-1).type_as(xq)
             scores = self.attn_dropout(scores)
             output = torch.matmul(scores,xv)
-            #恢复时间维度并合并头
-            output=output.transpose(1,2).contiguous().view(bsz,seqlen,-1)
-            #最终投影回残差流
-            output=self.wo(output)
-            output=self.resid_dropout(output)
-            return output
+        #恢复时间维度并合并头
+        output=output.transpose(1,2).contiguous().view(bsz,seqlen,-1)
+        #最终投影回残差流
+        output=self.wo(output)
+        output=self.resid_dropout(output)
+        return output
 class MLP(nn.Module):
     def __init__(self,dim:int,hidden_dim:int,multiple_of:int,dropout:float):
         super().__init__()
@@ -242,7 +242,7 @@ class Decoderlayer(nn.Module):
         #定义层的ID
         self.layer_id = layer_id
         #定义注意力计算的归一化层
-        self.attention.norm = RMSNorm(args.dim,eps=args.norm_eps)
+        self.attention_norm = RMSNorm(args.dim,eps=args.norm_eps)
         #定义前馈神经网络计算的归一化层
         self.ffn_norm = RMSNorm(args.dim,eps=args.norm_eps)
     def forward(self,x,freqs_cos,freqs_sin):
@@ -257,6 +257,7 @@ class Transformer(PreTrainedModel):
     config_class = ModelConfig#配置类
     last_loss:Optional[torch.Tensor]#记录最后一次计算的损失
     def __init__(self,args:ModelConfig=None):
+        args = args if args is not None else ModelConfig()
         super().__init__(args)
         #初始化模型参数
         self.args = args
@@ -277,7 +278,7 @@ class Transformer(PreTrainedModel):
         #输出层
         self.output=nn.Linear(args.dim,args.vocab_size,bias=False)
         #将词嵌入层的权重与输出层的权重共享
-        self.tok_embedding.weight=self.output.weight
+        self.tok_emb.weight=self.output.weight
         #预计算相对位置嵌入的频率
         freqs_cos,freqs_sin=precompute_freqs_cis(self.args.dim//self.args.n_heads,self.args.max_seq_len)
         self.register_buffer("freqs_cos",freqs_cos,persistent=False)
@@ -286,96 +287,66 @@ class Transformer(PreTrainedModel):
         self.apply(self._init_weights)
         #对残差投影进行特殊的缩放初始化
         for pn,p in self.named_parameters():
-            if pn.endswith('w3.weight') or pn.endswith('wo.bias'):
+            if pn.endswith(('w3.weight', 'wo.weight')):
                 torch.nn.init.normal_(p,mean=0.0,std=0.02/math.sqrt(2*args.n_layers))
         #初始化最后一次前向传播的损失属性
         self.last_loss=None
-        self.OUT=CausalLMOutputWithPast()#输出容器
+
         self._no_split_modules = [name for name,_ in self.named_modules()]
         #不分割的模块列表
     def _init_weights(self, module):
         #初始化权重的函数
         if isinstance(module,nn.Linear):
-            torch.nn.init.normal_(module.weight,mena=0.0 std=0.02)
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
-        elif ininstance(module,nn.Embedding):
+        elif isinstance(module,nn.Embedding):
             torch.nn.init.normal_(module.weight,mean=0.0,std=0.02)
-    def forward(self,tokens:torch.Tensor,targets:Optional[torch.Tensor]=None,
-                **keyargs) -> torch.Tensor:
-    """
-    tokens:optional[torch.Tensor]输入token张量
-    targets:optional[torch.Tensor]目标token张量
-    kv_cache :bool 是否使用键值缓存
-    keyargs：其他关键字参数
-    self.OUT:CausalLMOutputWithPastS
-    """
-    if 'input_ids' in keyargs:
-        tokens=keyargs['input_ids']
-    if 'attention_mask'in keyargs:
-        targets=keyargs['attention_mask']
-    #前向传播函数
-    _bsz,seqlen=tokens.shape
-    #通过词嵌入层和Dropout层
-    h=self.tok_embeddings(tokens)
-    h=self.dropout(h)
-    #获取相对位置嵌入的频率
-    freqs_cos=self.freqs_cos[:seqlen]
-    freqs_sin = self.freqs_sin[:seqlen]
-    #通过Decoder层
-    for layer in self.layers:
-        h=layer(h,freqs_cos,freqs_sin)
-    #通过归一化层
-    h=self.norm(h)
-    if targets is not None:
-        #如果给定了目标，计算损失
-        logits=self.output(h)
-        self.last_loss=F.cross_entropy(logits.view(-1,logits.size(-1)),targets.view(-1),ignore_index=0,reduction='none')
-    else:
-        #推理时的小优化：只对最后一个位置的输出进行前向传播
-        logits=self.output(h[:,[-1],:])
-        self.last_loss=None
-    #设置输出
-    self.OUT.__setitem__('logits',logits)
-    self.OUT.__setitem__('last_loss',self.last_loss)
-    return self.OUT
+
+    def forward(self, tokens=None, targets=None, input_ids=None, labels=None):
+        # pretrain.py supplies targets already shifted by one token.
+        tokens = tokens if tokens is not None else input_ids
+        if tokens is None or not 0 < tokens.size(1) <= self.args.max_seq_len:
+            raise ValueError("Expected tokens with length 1..max_seq_len")
+        n = tokens.size(1)
+        h = self.dropout(self.tok_emb(tokens))
+        for layer in self.layers:
+            h = layer(h, self.freqs_cos[:n], self.freqs_sin[:n])
+        h = self.norm(h)
+        self.last_loss = None
+        loss = None
+        if targets is not None:
+            logits = self.output(h)
+            self.last_loss = F.cross_entropy(
+                logits.flatten(0, 1), targets.reshape(-1), ignore_index=0, reduction='none')
+        elif labels is not None:
+            logits = self.output(h)
+            loss = F.cross_entropy(logits[:, :-1].reshape(-1, self.vocab_size),
+                                   labels[:, 1:].reshape(-1))
+        else:
+            logits = self.output(h[:, -1:])
+        out = CausalLMOutputWithPast(loss=loss, logits=logits)
+        out['last_loss'] = self.last_loss
+        return out
 
     @torch.inference_mode()
-    def generate(self,idx,stop_id=None,max_new_tokens=256,temperature=1.0,top_k=None):
-    """
-    给定输入序列idx(形状为(bz,seq_len)的长整型张量)，通过多次生成新的token来完成序列。
-    在model。eval()模式下运行。效率较低的采样版本，没有使用键k/v cache
-    """
-        index=idx.shape[1]
+    def generate(self, idx, stop_id=None, max_new_tokens=256, temperature=1.0, top_k=None):
+        start = idx.size(1)
+        finished = torch.zeros(idx.size(0), 1, dtype=torch.bool, device=idx.device)
         for _ in range(max_new_tokens):
-        #如果序列上下文过长，截断它都最大长度
-            idx_cond = idx if idx.size(1)<= self.args.max_seq_len else idx[:,-self.agrs.max_seq_len:]
-        #前向传播获取序列中最后一个位置的logits
-        logits=self(idx_cond).logits
-        logits=logits[:,-1,:]#只保留最后一个时间步的输出
-
-        if temperature==0.0:
-            #选择最有可能的索引
-            _, idx_next=torch.topk(logits,k=1,dim=-1)
-        else:
-            #缩放logits 并应用softmax
-            logits=logits/temperature
-            if top_k is not None:
-                v,_=torch.topk(logits,min(top_k,logits.size(-1))
-                logits[logits<v[:,[-1]]]=-float('Inf')
-            probs=F.softmax(logits,dim=-1)
-            idx_next=torch.multinomial(probs,num_samples=1)
-
-        if idx_next == stop_id:
-            break
-
-        #将采样的索引添加到序列中并继续
-        idx = torch.cat((idx,idx_next),dim=1)
-    return idx[:,index:]#只返回生成的token
-
-
-
-
-
-
-
+            logits = self(idx[:, -self.args.max_seq_len:]).logits[:, -1]
+            if temperature == 0:
+                token = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+                if top_k is not None:
+                    values = torch.topk(logits, min(top_k, logits.size(-1))).values
+                    logits = logits.masked_fill(logits < values[:, -1:], -torch.inf)
+                token = torch.multinomial(F.softmax(logits, dim=-1), 1)
+            if stop_id is not None:
+                token = token.masked_fill(finished, stop_id)
+                finished |= token.eq(stop_id)
+                if finished.all():
+                    break
+            idx = torch.cat((idx, token), dim=1)
+        return idx[:, start:]

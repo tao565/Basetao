@@ -1,5 +1,18 @@
-/data/
-.venv/
-.idea/
+# Python
 __pycache__/
 *.pyc
+.venv/
+# PyCharm
+.idea/
+# Dataset
+data/
+# Model weights
+*.pth
+*.pt
+*.safetensors
+base_model_*/
+sft_model_*/
+checkpoints/
+# Training logs
+runs/
+swanlog/
