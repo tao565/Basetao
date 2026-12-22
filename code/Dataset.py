@@ -12,7 +12,7 @@ class PretrainDataset(Dataset):
         self.max_len = max_length
         self.padding = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
         total_lines = 13000000
-        sample_size = 100000
+        sample_size = 2000000
 
         indices = set(random.sample(range(total_lines), sample_size))
         self.data = []

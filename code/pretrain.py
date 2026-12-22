@@ -1,13 +1,11 @@
 import os
+import json
 from pathlib import Path
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODEL_DIR = PROJECT_ROOT / "base_model_215M"
 TOKENIZER_DIR = PROJECT_ROOT / "tokenizer_tao"
 DATA_FILE = PROJECT_ROOT / "data" / "mobvoi_seq_monkey_general_open_corpus.jsonl"
-
 from transformers import AutoTokenizer
-
 import math
 import time
 import torch
@@ -37,11 +35,44 @@ def get_lr(it, all):
     assert 0 <= decay_ratio <= 1
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return min_lr + coeff * (args.learning_rate - min_lr)
+def start_tracking(checkpoint):
+    import sys
+    import swanlab
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    path = checkpoint.with_suffix(".swanlab.json")
+    state = {}
+    if checkpoint.exists() and path.exists():
+        state = json.loads(path.read_text(encoding="utf-8"))
+    resume = {"id": state["id"], "resume": "must"} if state else {}
+    run = swanlab.init(
+        project="Basetao", mode="online", on_online_error="raise",
+        log_dir=str(PROJECT_ROOT / "swanlog"),
+        name="Basetao-Pretrain", config=vars(args), **resume,
+    )
+    return run, path, state
+
+
+def save_progress(path, run_id, step, tokens, epoch):
+    # Log progress is independent of the less frequent weight saves.
+    data = {"id": run_id, "step": step, "tokens": tokens, "epoch": epoch}
+
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
 def train_epoch(epoch):
     """
     训练一个epoch的函数
     """
+    global total_tokens
     start_time = time.time()
+    window_start = time.perf_counter()
+    stats = torch.zeros(2, device=args.device, dtype=torch.float64)
+    grad_norm = None
     # 遍历数据加载器中的每个batch
     for step, (X, Y, loss_mask) in enumerate(train_loader):
         # 将数据转移到指定设备
@@ -70,7 +101,7 @@ def train_epoch(epoch):
             # 取消梯度缩放，准备梯度裁剪
             scaler.unscale_(optimizer)
             # 梯度裁剪，防止梯度爆炸
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             # 执行优化器步骤
             scaler.step(optimizer)
             # 更新scaler的缩放因子
@@ -78,26 +109,47 @@ def train_epoch(epoch):
             # 清零梯度，set_to_none=True可以节省内存
             optimizer.zero_grad(set_to_none=True)
         # 每log_interval步记录一次日志
-        if step % args.log_interval == 0:
+        valid = loss_mask.sum()
+        stats[0] += loss.detach().float() * args.accumulation_steps * valid
+        stats[1] += valid
+        if (step + 1) % args.log_interval == 0 or step + 1 == iter_per_epoch:
+            loss_sum, count = stats.tolist()
+            elapsed = time.perf_counter() - window_start
+            total_tokens += int(count)
+            mean_loss = loss_sum / max(count, 1)
             spend_time = time.time() - start_time
-            # 打印训练进度信息
+            global_step = step_offset + epoch * iter_per_epoch + step + 1
+            metrics = {
+                "Train/Loss": mean_loss,
+                "Train/PPL": math.exp(mean_loss) if mean_loss < 700 else float("inf"),
+                "Train/Learning_Rate": lr,
+                "Train/Epoch": epoch_offset + epoch + (step + 1) / iter_per_epoch,
+                "Train/Valid_Tokens": total_tokens,
+                "Speed/Valid_Tokens_per_sec": count / max(elapsed, 1e-9),
+            }
+            if grad_norm is not None:
+                metrics["Train/Grad_Norm"] = grad_norm.item()
+                grad_norm = None
+            if device_type == "cuda":
+                metrics["GPU/Memory_GB"] = torch.cuda.memory_allocated(args.device) / 1024**3
+                metrics["GPU/Peak_GB"] = torch.cuda.max_memory_allocated(args.device) / 1024**3
+            stats.zero_()
+            window_start = time.perf_counter()
             Logger(
                 'Epoch:[{}/{}]({}/{}) loss:{:.3f} lr:{:.7f} epoch_Time:{}min;'.format(
                     epoch + 1,
                     args.epochs,
-                    step,
+                    step + 1,
                     iter_per_epoch,
-                    loss.item() * args.accumulation_steps,
+                    mean_loss,
                     optimizer.param_groups[-1]['lr'],
                     spend_time / (step + 1) * iter_per_epoch // 60 - spend_time // 60
                 )
             )
             # 如果启用SwanLab，记录训练指标
             if args.use_swanlab:
-                swanlab.log({
-                    "loss": loss.item() * args.accumulation_steps,
-                    "lr": optimizer.param_groups[-1]['lr']
-                })
+                swanlab.log(metrics, step=global_step)
+                save_progress(progress_path, run.id, global_step, total_tokens, metrics["Train/Epoch"])
         # 每save_interval步保存一次模型
         if (step + 1) % args.save_interval == 0 or (step + 1) == iter_per_epoch:
             model.eval()
@@ -108,32 +160,24 @@ def train_epoch(epoch):
             torch.save(state_dict, ckp)
             # 切换回训练模式
             model.train()
-
 def init_model():
     """
     初始化模型和分词器
     """
-
     def count_parameters(model):
         """
         统计模型中可训练参数的数量
         """
         return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
     # 获取项目根目录
-
-
     # 加载本地训练好的分词器
     tokenizer = AutoTokenizer.from_pretrained(
         str(TOKENIZER_DIR)
     )
-
     # 根据配置创建Transformer模型
     model = Transformer(lm_config)
-
     # 构建权重文件路径
     ckp = f'{args.save_dir}/pretrain_{lm_config.dim}_{lm_config.n_layers}_{lm_config.vocab_size}.pth'
-
     # 检查是否存在之前训练的权重
     if os.path.exists(ckp):
         model.load_state_dict(
@@ -142,26 +186,19 @@ def init_model():
         Logger("成功加载已有模型权重，继续训练")
     else:
         Logger("未发现模型权重，从零开始训练")
-
     # 检查可用GPU数量
     num_gpus = torch.cuda.device_count()
-
     if num_gpus > 1:
         Logger(f"Using {num_gpus} GPUs with DataParallel!")
         model = torch.nn.DataParallel(model)
-
     # 将模型移动到指定设备
     model = model.to(args.device)
-
     # 打印模型参数量
     Logger(f'LLM总参数量：{count_parameters(model) / 1e6:.3f} 百万')
-
     return model, tokenizer
 if __name__ == "__main__":
-
     # ==================== 命令行参数解析 ====================
     parser = argparse.ArgumentParser(description="Basetao Pretraining")
-
     # 基础训练参数
     parser.add_argument("--out_dir", type=str, default=str(MODEL_DIR), help="模型输出目录")
     parser.add_argument("--epochs", type=int, default=1, help="训练轮数")
@@ -171,7 +208,7 @@ if __name__ == "__main__":
     parser.add_argument("--dtype", type=str, default="bfloat16", help="数据类型")
 
     # 实验跟踪和数据加载参数
-    parser.add_argument("--use_swanlab", action="store_true", help="是否使用SwanLab进行实验跟踪")
+    parser.add_argument("--use_swanlab", action=argparse.BooleanOptionalAction, default=True, help="是否使用SwanLab进行实验跟踪")
     parser.add_argument("--num_workers", type=int, default=0, help="数据加载的工作进程数")
     parser.add_argument("--data_path", type=str,
                         default=str(DATA_FILE),
@@ -200,15 +237,6 @@ if __name__ == "__main__":
             args.device = "cpu"
 
     # ==================== 实验跟踪初始化 ====================
-    if args.use_swanlab:
-        import swanlab
-
-        run = swanlab.init(
-            project="Basetao",
-            experiment_name="Basetao-Pretrain",
-            config=vars(args),
-        )
-
     # ==================== 模型配置 ====================
     lm_config = ModelConfig(
         dim=1024,
@@ -244,7 +272,6 @@ if __name__ == "__main__":
         tokenizer,
         max_length=max_seq_len
     )
-
     # 创建数据加载器
     train_loader = DataLoader(
         train_ds,
@@ -254,21 +281,28 @@ if __name__ == "__main__":
         shuffle=True,
         num_workers=args.num_workers
     )
-
     # ==================== 优化器初始化 ====================
     scaler = torch.amp.GradScaler(
         "cuda",
         enabled=(args.dtype == "float16" and device_type == "cuda")
     )
-
     optimizer = optim.Adam(
         model.parameters(),
         lr=args.learning_rate
     )
-
     # ==================== 开始训练 ====================
     iter_per_epoch = len(train_loader)
-
-    for epoch in range(args.epochs):
-        train_epoch(epoch)
-
+    progress = {}
+    if args.use_swanlab:
+        import swanlab
+        checkpoint = Path(args.save_dir) / f"pretrain_{lm_config.dim}_{lm_config.n_layers}_{lm_config.vocab_size}.pth"
+        run, progress_path, progress = start_tracking(checkpoint)
+    step_offset = progress.get("step", 0)
+    epoch_offset = progress.get("epoch", 0)
+    total_tokens = progress.get("tokens", 0)
+    try:
+        for epoch in range(args.epochs):
+            train_epoch(epoch)
+    finally:
+        if args.use_swanlab:
+            swanlab.finish()
