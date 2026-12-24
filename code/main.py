@@ -23,5 +23,14 @@ else:
 # 按装订区域中的绿色按钮以运行脚本。
 if __name__ == '__main__':
     print_hi('PyCharm')
+import json
+
+with open("../data/alpaca_gpt4_data_zh.json",
+          "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+print(len(data))
+print(data[0])
+print(data[1])
 
 # 访问 https://www.jetbrains.com/help/pycharm/ 获取 PyCharm 帮助
